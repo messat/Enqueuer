@@ -7,7 +7,7 @@ A .NET 10 console app that starts the nightly security scan of every repository 
 - **queues** one scan request per remaining repository on `scan-nightly`, an Azure Storage queue, each with its own correlation ID,
 - **logs** a summary of the run, so a night that failed or queued nothing can be found in Log Analytics.
 
-It is one part of Code Repo Analysis. RepoScanner's scanner takes each request from the queue, clones the repository and scans it for hard-coded secrets, vulnerable NuGet packages and insecure code patterns, and the Code Repo Analysis Dashboard shows what it found. The decisions behind the enqueuer are in [docs/adr](docs/adr/README.md), and each Issue's design is in [docs/design](docs/design).
+It is one part of Code Repo Analysis. [RepoScanner](https://github.com/messat/RepoScanner)'s scanner takes each request from the queue, clones the repository and scans it for hard-coded secrets, vulnerable NuGet packages and insecure code patterns, and the [Code Repo Analysis Dashboard](https://github.com/messat/Dashboard) shows what it found. The decisions behind the enqueuer are in [docs/adr](docs/adr/README.md), and each Issue's design is in [docs/design](docs/design).
 
 ## Demo
 
@@ -21,7 +21,7 @@ This GitHub repository is a copy of the working repository in Azure DevOps, with
 
 - Numbers such as `#84` or `#117` are work items on the project's Azure Boards. Issues 1 to 6 are `#79` to `#84`, one `feature/` branch each.
 - `Merged PR 27` and the like are pull requests in Azure DevOps. `develop` holds the finished work; `main` received it as a release in PR 29.
-- `ENQ-ADR-001` and `ENQ-ADR-002` are this repository's decision records. `RepoScanner ADR-0nn` and `RepoScanner Issue n` refer to the RepoScanner repository.
+- `ENQ-ADR-001` and `ENQ-ADR-002` are this repository's decision records. `RepoScanner ADR-0nn` and `RepoScanner Issue n` refer to the [RepoScanner repository](https://github.com/messat/RepoScanner).
 
 ## How it works
 
@@ -264,7 +264,7 @@ A skipped repository looks like `Skipped Kudos Wall/ProblemApp: Disabled`. If Az
 
 ## Scan what it queued
 
-To see RepoScanner's scanner take a run's requests, run both apps locally writing JSON, the enqueuer first, as on 2026-10-10 (#121; by hand on 2026-10-08 for #111). It needs the scanner's one-off setup from RepoScanner's README: **Scan from the queue locally**, for its PAT, and **Database and migrations**, for SQL Server Express, the `RepoScanner` database and `Scanner__Database__ConnectionString`. The commands are PowerShell.
+To see RepoScanner's scanner take a run's requests, run both apps locally writing JSON, the enqueuer first, as on 2026-10-10 (#121; by hand on 2026-10-08 for #111). It needs the scanner's one-off setup from RepoScanner's README: [Scan from the queue locally](https://github.com/messat/RepoScanner#scan-from-the-queue-locally), for its PAT, and [Database and migrations](https://github.com/messat/RepoScanner#database-and-migrations), for SQL Server Express, the `RepoScanner` database and `Scanner__Database__ConnectionString`. The commands are PowerShell.
 
 1. Check the queue is empty, so the scanner scans only this run's requests. Peeking changes nothing:
 
@@ -342,7 +342,7 @@ The same correlation ID is on every scanner log line about that request, as step
 
 ## Logs
 
-The searches below are for Log Analytics, where Container Apps keeps the job's output. Container Apps puts each line in the `Log` column of `ContainerAppConsoleLogs` as text, so a search first unpacks it with `parse_json`, as in RepoScanner's README (Logs). Each was run against the dev workspace on 2026-12-10. The ID in the first is the one from Scan what it queued; in Azure, use one from a night's `Queued` line. For one of the 2026-12-10 run's IDs it found the enqueuer's `Queued` line and 13 of the scanner's lines.
+The searches below are for Log Analytics, where Container Apps keeps the job's output. Container Apps puts each line in the `Log` column of `ContainerAppConsoleLogs` as text, so a search first unpacks it with `parse_json`, as in RepoScanner's README ([Logs](https://github.com/messat/RepoScanner#logs)). Each was run against the dev workspace on 2026-12-10. The ID in the first is the one from Scan what it queued; in Azure, use one from a night's `Queued` line. For one of the 2026-12-10 run's IDs it found the enqueuer's `Queued` line and 13 of the scanner's lines.
 
 One request, from the enqueuer to the end of its scan:
 
@@ -376,7 +376,7 @@ ContainerAppConsoleLogs
 
 A completed run that sent nothing is still `Completed` at `Information`, so no warning marks it: this search finds it. On 2026-12-10 neither this search nor the one before found anything for the last week: each night had listed 5 repositories, sent 5 and completed.
 
-RepoScanner's rejected-PAT alert search also matches the enqueuer's line, since both write a `Fatal` line starting `Azure DevOps refused the token` and tests on each side pin it:
+RepoScanner's [rejected-PAT alert search](https://github.com/messat/RepoScanner#alerts) also matches the enqueuer's line, since both write a `Fatal` line starting `Azure DevOps refused the token` and tests on each side pin it:
 
 ```kusto
 ContainerAppConsoleLogs
