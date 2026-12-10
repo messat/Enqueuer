@@ -1,6 +1,96 @@
 # Enqueuer
 
-The scheduled job that lists every repository in the Azure DevOps organisation and puts one scan request per repository on `scan-nightly`, for RepoScanner's scanner to pick up. The decisions behind it are in [docs/adr](docs/adr/README.md), and each Issue's design is in [docs/design](docs/design).
+A .NET 10 console app that starts the nightly security scan of every repository in an Azure DevOps organisation. It runs as an Azure Container Apps job at 02:00 UTC, and each night it:
+
+- **lists** every repository in the organisation through the Azure DevOps REST API,
+- **skips** the ones with nothing to scan: disabled, in maintenance, or empty,
+- **queues** one scan request per remaining repository on `scan-nightly`, an Azure Storage queue, each with its own correlation ID,
+- **logs** a summary of the run, so a night that failed or queued nothing can be found in Log Analytics.
+
+It is one part of Code Repo Analysis. [RepoScanner](https://github.com/messat/RepoScanner)'s scanner takes each request from the queue, clones the repository and scans it for hard-coded secrets, vulnerable NuGet packages and insecure code patterns, and the [Code Repo Analysis Dashboard](https://github.com/messat/Dashboard) shows what it found. The decisions behind the enqueuer are in [docs/adr](docs/adr/README.md), and each Issue's design is in [docs/design](docs/design).
+
+## Demo
+
+<a href="https://www.youtube.com/watch?v=RfSHf4KlVD0"><img src="https://img.youtube.com/vi/RfSHf4KlVD0/maxresdefault.jpg" alt="Code Repo Analysis Dashboard demo video" width="640"></a>
+
+The enqueuer has no screen of its own, so the video shows the Code Repo Analysis Dashboard, where the results of the scans it queues each night appear.
+
+## About this repository
+
+This GitHub repository is a copy of the working repository in Azure DevOps, with its full history: every commit, every feature branch and every pull request merge, from the first commit on 2026-10-08. That's why the docs and commit messages refer to Azure DevOps:
+
+- Numbers such as `#84` or `#117` are work items on the project's Azure Boards. Issues 1 to 6 are `#79` to `#84`, one `feature/` branch each.
+- `Merged PR 27` and the like are pull requests in Azure DevOps. `develop` holds the finished work; `main` received it as a release in PR 29.
+- `ENQ-ADR-001` and `ENQ-ADR-002` are this repository's decision records. `RepoScanner ADR-0nn` and `RepoScanner Issue n` refer to the [RepoScanner repository](https://github.com/messat/RepoScanner).
+
+## How it works
+
+```mermaid
+flowchart LR
+    ADO[("Azure DevOps<br/>organisation")]
+    KV[("Key Vault<br/>PAT")]
+
+    subgraph JOB["Enqueuer (this repo)<br/>Container Apps job, 02:00 UTC"]
+        LIST["List repositories"]
+        SELECT["Skip disabled,<br/>in maintenance and empty"]
+        SEND["Send one scan request<br/>per repository"]
+    end
+
+    Q[["scan-nightly<br/>Azure Storage queue"]]
+
+    subgraph CRA["Code Repo Analysis"]
+        SCAN["RepoScanner scanner<br/>clone + scan"]
+        DB[("Azure SQL<br/>scan runs + findings")]
+        DASH["Dashboard"]
+    end
+
+    KV -.->|secret reference| JOB
+    ADO -- "REST API, PAT" --> LIST
+    LIST --> SELECT --> SEND
+    SEND -- "JSON request +<br/>correlation ID" --> Q
+    Q --> SCAN
+    SCAN --> DB
+    DB --> DASH
+```
+
+1. **Listing.** The job starts with its settings from environment variables and the PAT from Key Vault, and lists the organisation's repositories through the Azure DevOps REST API. A failed call is retried up to 3 times over at most 2 minutes; a refused PAT stops it at once.
+2. **Choosing.** Disabled repositories, those in maintenance and empty ones (no default branch) are skipped, each with a log line giving the reason. Forks are queued like any other.
+3. **Queuing.** Each remaining repository gets one scan request, a small JSON message with its project, name, ID, default branch and a new correlation ID, sent to `scan-nightly` with the job's managed identity. Its format is pinned by contract tests here and in RepoScanner, which read the same example, [docs/contracts/scan-request.example.json](docs/contracts/scan-request.example.json) (ENQ-ADR-001).
+4. **Reporting.** The run ends with one summary line: how many repositories were listed, skipped by reason, sent and not sent, and how the run ended. The exit code says the same (see Exit codes). In Azure every line is JSON, so one correlation ID follows a request from the enqueuer's `Queued` line through every one of the scanner's lines (see Logs).
+
+## Tech stack
+
+- .NET 10 console app on the .NET Generic Host, with every setting checked at start-up
+- The Azure DevOps REST API through `HttpClient`, with `Microsoft.Extensions.Http.Resilience` for retries
+- Azure Storage Queues (`Azure.Storage.Queues`), signed in with a managed identity through `Azure.Identity`, or Azurite locally
+- Serilog, writing text in Development and one compact JSON object per line everywhere else
+- NUnit, with coverlet enforcing 80% line coverage
+- Docker: a two-stage image on the .NET 10 runtime, running as a non-root user
+- Azure Pipelines, Azure Container Apps Jobs, Azure Container Registry and Key Vault
+
+## Project structure
+
+```text
+Enqueuer/
+|-- Enqueuer.sln
+|-- Dockerfile                 Two-stage image: build with the SDK, run on the runtime
+|-- azure-pipelines.yml        Build and test, push the image, deploy the job
+|-- deploy/                    Deploy-EnqueuerJob.ps1, which creates or updates the job
+|-- scripts/                   test-container.ps1, the 13 end-to-end container checks
+|-- docs/
+|   |-- adr/                   Decision records for this repository
+|   |-- design/                One design per Issue
+|   `-- contracts/             The scan request example both apps test against
+|-- src/Enqueuer/
+|   |-- AzureDevOps/           Lists the repositories through the REST API
+|   |-- Repositories/          Chooses which to queue, and why the rest are skipped
+|   |-- Queue/                 The scan request, and sending it to the queue
+|   |-- Configuration/         Settings, checked when the app starts
+|   |-- Logging/               Text or JSON log lines
+|   |-- EnqueueOrchestrator.cs One run, from listing to the summary
+|   `-- Program.cs             Host, start-up checks and exit codes
+`-- tests/Enqueuer.Tests/      NUnit tests, with fakes for Azure DevOps and the queue
+```
 
 ## Build and test
 
@@ -11,7 +101,7 @@ dotnet build Enqueuer.sln
 dotnet test Enqueuer.sln
 ```
 
-`dotnet test` fails when line coverage of the `Enqueuer` project drops below 80%. This release has no pipeline (RepoScanner ADR-029), so run it before completing a pull request. In an interactive terminal, add `--tl:off` to see the coverage table. The tests need no network, no PAT and no Azurite: fakes stand in for Azure DevOps and the queue.
+There are 213 tests, and they need no network, no PAT and no Azurite: fakes stand in for Azure DevOps and the queue. `dotnet test` fails when line coverage of the `Enqueuer` project drops below 80%; on 2026-12-09 it was 100%. In an interactive terminal, add `--tl:off` to see the coverage table. The pipeline runs the same tests after every merge into `develop`, and stops before building the image if they fail (see Deployment). Nothing runs them on a pull request, so run them before completing one.
 
 ## Run
 
@@ -65,7 +155,7 @@ Needs Docker Desktop, using Linux containers. Build it from the repository root:
 docker build -t enqueuer:v1 .
 ```
 
-The tag is `v1`, set by hand: this release has no pipeline to tag images with a build ID, and the image is never pushed to a registry (RepoScanner ADR-029; RepoScanner ADR-005, amended 2026-10-04). No image here is tagged `latest`.
+Locally the tag is `v1`, set by hand, and the image stays on your machine. The pipeline builds the same Dockerfile, tags each image with its build ID and pushes it to the registry (see Deployment). No image is tagged `latest`.
 
 ### Its settings: .env
 
@@ -119,6 +209,28 @@ Needs Docker Desktop, Azurite, the Azure CLI, a network connection to Azure DevO
 
 It leaves check 13's requests on `scan-nightly` for the scanner (see Scan what it queued), so the next run stops at check 11 until the scanner has taken them. On 2026-10-10 all 13 checks passed, queuing BlacklightInternalsMo's 5 repositories.
 
+## Deployment
+
+In Azure the enqueuer runs as `job-enqueuer-dev`, an Azure Container Apps job with a schedule trigger, in the `code-reposcanner-dev` environment. It was first deployed on 2026-10-19 (Issue 6). `azure-pipelines.yml` builds and deploys it after every merge into `develop`, in three stages on Microsoft-hosted Linux agents:
+
+1. **Build and test:** restore, build, and `dotnet test` with the coverage gate, then publish the test results and the coverage report.
+2. **Image:** build the Dockerfile and push the image to the `enqreposcannerdev` container registry, tagged with the build ID.
+3. **Deploy:** run `deploy/Deploy-EnqueuerJob.ps1`, which checks the image is in the registry, then creates the job if it is missing, or updates it to the new image and puts every setting back, so the job is changed only by the pipeline.
+
+A change only to documentation does not start the pipeline. It signs in to Azure through a service connection that uses Workload Identity Federation, so Azure DevOps holds no secret. To roll back, re-run the Deploy stage of the run that built the earlier image.
+
+| Job setting | Value |
+|---|---|
+| Schedule | `0 2 * * *`: 02:00 UTC every night |
+| Timeout | 600 seconds |
+| Retries | 1 |
+| CPU and memory | 0.25 CPU, 0.5 GiB |
+| Identity | The user-assigned managed identity `id-scanner`, shared with the scanner. It pulls the image, reads the PAT and adds messages to `scan-nightly` |
+| Queue | `Enqueuer__Queue__ServiceUri`, with the managed identity, not a connection string |
+| PAT | A Key Vault secret reference to `azure-devops-pat`, never in the pipeline or the image |
+
+On 2026-12-10 Azure listed the job's last 20 runs, one a night from 2026-11-21, all `Succeeded`, on image `enqueuer:7`.
+
 ## What it logs
 
 The enqueuer logs one line per skipped repository, with its reason, then one `Queued` line per scan request sent, with its correlation ID, and ends the run with one summary line saying how it went. A repository is skipped when it is disabled, in maintenance, or empty (no default branch); forks are queued like any other.
@@ -152,7 +264,7 @@ A skipped repository looks like `Skipped Kudos Wall/ProblemApp: Disabled`. If Az
 
 ## Scan what it queued
 
-To see RepoScanner's scanner take a run's requests, run both apps locally writing JSON, the enqueuer first, as on 2026-10-10 (#121; by hand on 2026-10-08 for #111). It needs the scanner's one-off setup from RepoScanner's README: **Scan from the queue locally**, for its PAT, and **Database and migrations**, for SQL Server Express, the `RepoScanner` database and `Scanner__Database__ConnectionString`. The commands are PowerShell.
+To see RepoScanner's scanner take a run's requests, run both apps locally writing JSON, the enqueuer first, as on 2026-10-10 (#121; by hand on 2026-10-08 for #111). It needs the scanner's one-off setup from RepoScanner's README: [Scan from the queue locally](https://github.com/messat/RepoScanner#scan-from-the-queue-locally), for its PAT, and [Database and migrations](https://github.com/messat/RepoScanner#database-and-migrations), for SQL Server Express, the `RepoScanner` database and `Scanner__Database__ConnectionString`. The commands are PowerShell.
 
 1. Check the queue is empty, so the scanner scans only this run's requests. Peeking changes nothing:
 
@@ -230,7 +342,7 @@ The same correlation ID is on every scanner log line about that request, as step
 
 ## Logs
 
-The searches below are for Log Analytics, once the apps are deployed to Azure Container Apps. They have not been run: there is no Azure in this release (RepoScanner ADR-029), and the local filter above shows only that the property names match, not that Container Apps keeps each line whole in the `Log` column. Container Apps puts each line in the `Log` column of `ContainerAppConsoleLogs` as text, so a search first unpacks it with `parse_json`, as in RepoScanner's README (Logs). The ID in the first is the one from Scan what it queued.
+The searches below are for Log Analytics, where Container Apps keeps the job's output. Container Apps puts each line in the `Log` column of `ContainerAppConsoleLogs` as text, so a search first unpacks it with `parse_json`, as in RepoScanner's README ([Logs](https://github.com/messat/RepoScanner#logs)). Each was run against the dev workspace on 2026-12-10. The ID in the first is the one from Scan what it queued; in Azure, use one from a night's `Queued` line. For one of the 2026-12-10 run's IDs it found the enqueuer's `Queued` line and 13 of the scanner's lines.
 
 One request, from the enqueuer to the end of its scan:
 
@@ -262,9 +374,9 @@ ContainerAppConsoleLogs
 | project TimeGenerated, Listed = toint(e.ListedCount), ToQueue = toint(e.ToScanCount), Skipped = toint(e.SkippedRepositoryCount)
 ```
 
-A completed run that sent nothing is still `Completed` at `Information`, so no warning marks it: this search finds it.
+A completed run that sent nothing is still `Completed` at `Information`, so no warning marks it: this search finds it. On 2026-12-10 neither this search nor the one before found anything for the last week: each night had listed 5 repositories, sent 5 and completed.
 
-RepoScanner's rejected-PAT alert search also matches the enqueuer's line, since both write a `Fatal` line starting `Azure DevOps refused the token` and tests on each side pin it:
+RepoScanner's [rejected-PAT alert search](https://github.com/messat/RepoScanner#alerts) also matches the enqueuer's line, since both write a `Fatal` line starting `Azure DevOps refused the token` and tests on each side pin it:
 
 ```kusto
 ContainerAppConsoleLogs
@@ -272,6 +384,8 @@ ContainerAppConsoleLogs
 | where tostring(e["@l"]) == "Fatal" and tostring(e["@m"]) startswith "Azure DevOps refused the token"
 | project TimeGenerated, ContainerGroupName, Message = tostring(e["@m"])
 ```
+
+It has found real ones. From 2026-11-11 to 2026-11-15 Azure DevOps refused the job's PAT: each night's run, and the retry after it, failed within seconds with a `Failed` summary and this `Fatal` line. A new PAT was added to Key Vault at 16:02 on 2026-11-15. A run by hand a minute later still failed; the next, at 16:52, completed, as has every night since.
 
 A run stopped by the start-up settings check never starts, so it has no summary and the search for runs that started but did not complete cannot find it: it logs only its `Fatal` line, whose `@m` starts `Invalid configuration`, so look for that too.
 
@@ -332,14 +446,16 @@ The reason in brackets is repeated once for each try.
 - A missing queue is found only when there is something to send, after Azure DevOps has been called. With no repository to scan, the enqueuer exits 0 without touching the queue.
 - After a failed send, the requests already sent stay on the queue, and a re-run sends every repository again. Until RepoScanner Issue 13 (#76) drops requests already satisfied, those repositories are scanned twice, which is harmless: findings are matched on fingerprint.
 - One send that keeps timing out takes about 10 minutes across its 6 attempts of up to 100 seconds each.
-- A missing queue gives exit code 2 locally. In Azure a misspelt queue name may be answered `403`, not `404`, because the job's identity may only add messages to `scan-nightly`, so it would exit 1 instead. This is still to be checked when the job is deployed (Issue 6).
+- A missing queue gives exit code 2 locally. In Azure a misspelt queue name may be answered `403`, not `404`, because the job's identity may only add messages to `scan-nightly`, so it would exit 1 instead. This has not been tried in Azure.
 - The enqueuer sends Azure DevOps' repository names unchanged. A name the scanner would refuse, possible only if it was made through the API around Azure DevOps' naming rules, gets that one request moved to `scan-nightly-poison` by the scanner, with its warning.
 - The enqueuer's copy of the scan request is tied to the scanner's only by the contract tests on each side, which read the same example message (ENQ-ADR-001).
 - On a failure the summary comes just before the Fatal line, not after it: the orchestrator logs the summary, then `Program` logs the Fatal line when the exception reaches it.
 - A run stopped by the start-up settings check (`Invalid configuration`, exit code 2) has no summary. It stops before the run starts, with one Fatal line.
 - When the listing fails, the summary says `0 listed`. That means nothing was listed, not that Azure DevOps listed nothing, so read it with its status and error.
-- The searches in Logs have not been run against Log Analytics: there is none in this release (RepoScanner ADR-029). The local filter shows the property names match, not that Container Apps keeps each line whole in `Log`. For Issue 6 to check.
-- Nothing runs the container on a schedule locally: it is started by hand. The 02:00 schedule is the Azure job's, in Issue 6.
+- Nothing runs the tests on a pull request: the pipeline runs only after a merge into `develop`. The build validation policy its comments describe was never added in Azure DevOps.
+- Locally nothing runs the container on a schedule: it is started by hand. In Azure the job's own schedule runs it at 02:00 UTC (see Deployment).
+- There is one environment, dev (`job-enqueuer-dev`), and no production job.
+- The PAT in Key Vault has an expiry date, and once it passes the job fails every night, as from 2026-11-11 to 2026-11-15 (see Logs). A new PAT goes into Key Vault as a new version of `azure-devops-pat`.
 - `.env` holds its own copy of the PAT. A renewed PAT must be copied there too, or the container exits 1 with `Azure DevOps refused the token`.
 - `enqueuer:v1` names what was built, not an exact build: a rebuild picks up Microsoft's newest .NET 10 patch under the same tag, as the scanner's `reposcanner:v1` does.
 - `test-container.ps1` peeks at most 32 messages, so check 13 fails, saying why, if more than 32 requests are sent.
